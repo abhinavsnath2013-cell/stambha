@@ -504,6 +504,82 @@ fn expansion_rom(
     found
 }
 
+/// Gives a register BAR that firmware left without an address one, as
+/// Linux's PCI core assigns an unassigned resource (`pci=realloc`): the
+/// lowest place aligned to its size in the non-prefetchable window of the
+/// bridge above, clear of every BAR firmware sized below that bridge
+/// (`stela_boot_core::pci_map::rom_room`, which places an expansion ROM the
+/// same way), written with decoding off and read back. Whether the host
+/// holds the place is checked before anything is written. Where a step does
+/// not hold, the BAR is put back to 0 and `false` is returned, so the claim
+/// is refused as it was.
+fn assign_register_bar(
+    services: &dyn NativeServices,
+    function: &mut Function<OwnedConfig>,
+    index: usize,
+    size: u64,
+    wide: bool,
+) -> bool {
+    use stela_boot_core::pci_map::rom_room;
+    use stela_drivers::bus::pci::regs::{BASE_ADDRESS_0, COMMAND, COMMAND_MEMORY};
+    let address = function.address;
+    let offset = BASE_ADDRESS_0 + 4 * index as u16;
+    // Register windows are 16 MiB or so; a larger BAR is not one.
+    if !size.is_power_of_two() || size > 1 << 28 {
+        return false;
+    }
+    // Decoding off, as firmware leaves a GPU it does not drive.
+    match function.config().read16(COMMAND) {
+        Ok(command) if command != u16::MAX && command & COMMAND_MEMORY == 0 => {}
+        _ => return false,
+    }
+    let Some(start) = firmware_map()
+        .and_then(|map| rom_room(&map.functions, address.segment, address.bus, size))
+        .filter(|&start| start != 0 && start + size <= 1 << 32)
+    else {
+        output::arguments(format_args!(
+            "GPU {address}: its register BAR of {size:#x} bytes has no place in the window above it\n"
+        ));
+        return false;
+    };
+    // The host must hold the place, as it does for every BAR a claim takes;
+    // the resource is given back for the claim to take again.
+    match services.bar_resource(
+        address,
+        Bar::Memory {
+            address: start,
+            size,
+            prefetchable: false,
+            wide,
+        },
+    ) {
+        Ok(resource) => drop(resource),
+        Err(_) => return false,
+    }
+    let config = function.config();
+    let written = config.write32(offset, start as u32).and_then(|()| {
+        if wide {
+            config.write32(offset + 4, 0)
+        } else {
+            Ok(())
+        }
+    });
+    // The type bits of the register are read-only; the address bits are not.
+    let kept = matches!(config.read32(offset), Ok(word) if word & !0xf == start as u32);
+    if written.is_err() || !kept {
+        let _ = config.write32(offset, 0);
+        if wide {
+            let _ = config.write32(offset + 4, 0);
+        }
+        return false;
+    }
+    output::arguments(format_args!(
+        "GPU {address}: its register BAR of {size:#x} bytes, unassigned by firmware, placed at \
+         {start:#x} in the window above it, decoding off, as Linux assigns it\n"
+    ));
+    true
+}
+
 /// Who runs PE work on the boot CPU, once the PEs run.
 static HUB: AtomicPtr<Hub> = AtomicPtr::new(ptr::null_mut());
 static BOOT_PE: AtomicUsize = AtomicUsize::new(0);
@@ -1876,8 +1952,22 @@ fn claim(
         ..Placement::default()
     };
     let (mut bars, mut resources) = (Vec::new(), ManuallyDrop::new(Vec::new()));
-    let function_bars = function.bars().map_err(ServiceError::Config)?;
+    let mut function_bars = function.bars().map_err(ServiceError::Config)?;
     let register_bar = (stack.kernel.registers)(adapter);
+    // A hybrid laptop's discrete GPU may come out of the firmware with no
+    // address in its register BAR. That claim is refused just below, so
+    // placing the BAR where Linux's PCI core would is a change only for a
+    // GPU that otherwise does not start.
+    if let Some(Bar::Memory {
+        address: 0,
+        size,
+        prefetchable: false,
+        wide,
+    }) = function_bars[register_bar]
+        && assign_register_bar(services, function, register_bar, size, wide)
+    {
+        function_bars = function.bars().map_err(ServiceError::Config)?;
+    }
     if let Err(why) =
         gpu::cold::register_bar(function_bars[register_bar], PAGE, stack.vendor.pci_id())
     {
