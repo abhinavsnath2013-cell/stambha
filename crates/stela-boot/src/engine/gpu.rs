@@ -558,14 +558,12 @@ fn restore_plan(
 /// `pci_restore_state` does. The firmware map taken while it was on holds
 /// where firmware had put each BAR ([`restore_plan`]), and the bridges above
 /// it kept their windows, since only the slot's power was cycled. With
-/// decoding off, each BAR is written back where it was, the host is asked
-/// to hold every span first, and the BARs are read back; a BAR that does not
-/// read back puts them all to 0 again and `false` is returned, so the claim
-/// is refused as it was.
-fn restore_bars_from_firmware(
-    services: &dyn NativeServices,
-    function: &mut Function<OwnedConfig>,
-) -> bool {
+/// decoding off, each BAR is written back where it was and read back; a BAR
+/// that does not read back puts them all to 0 again and `false` is returned,
+/// so the claim is refused as it was. The host is not asked to hold a span
+/// here: a claim is kept by the host's registry, and the claim below takes
+/// each span once, refusing one the host's windows do not hold.
+fn restore_bars_from_firmware(function: &mut Function<OwnedConfig>) -> bool {
     use stela_drivers::bus::pci::regs::{BASE_ADDRESS_0, COMMAND, COMMAND_MEMORY};
     let address = function.address;
     match function.config().read16(COMMAND) {
@@ -592,17 +590,6 @@ fn restore_bars_from_firmware(
         ));
         return false;
     };
-    for bar in plan.iter().flatten() {
-        match services.bar_resource(address, *bar) {
-            Ok(resource) => drop(resource),
-            Err(error) => {
-                output::arguments(format_args!(
-                    "GPU {address}: the host does not hold {bar:?}, not restored: {error:?}\n"
-                ));
-                return false;
-            }
-        }
-    }
     let config = function.config();
     let mut written = true;
     for (index, planned) in plan.iter().enumerate() {
@@ -650,88 +637,6 @@ fn restore_bars_from_firmware(
     }
     output::arguments(format_args!(
         "GPU {address}: its BARs written back where the firmware had them, decoding off: {plan:?}\n"
-    ));
-    true
-}
-
-/// Gives a register BAR that firmware left without an address one, as
-/// Linux's PCI core assigns an unassigned resource (`pci=realloc`): the
-/// lowest place aligned to its size in the non-prefetchable window of the
-/// bridge above, clear of every BAR firmware sized below that bridge
-/// (`stela_boot_core::pci_map::rom_room`, which places an expansion ROM the
-/// same way), written with decoding off and read back. Whether the host
-/// holds the place is checked before anything is written. Where a step does
-/// not hold, the BAR is put back to 0 and `false` is returned, so the claim
-/// is refused as it was.
-fn assign_register_bar(
-    services: &dyn NativeServices,
-    function: &mut Function<OwnedConfig>,
-    index: usize,
-    size: u64,
-    wide: bool,
-) -> bool {
-    use stela_boot_core::pci_map::rom_room;
-    use stela_drivers::bus::pci::regs::{BASE_ADDRESS_0, COMMAND, COMMAND_MEMORY};
-    let address = function.address;
-    let offset = BASE_ADDRESS_0 + 4 * index as u16;
-    // Register windows are 16 MiB or so; a larger BAR is not one.
-    if !size.is_power_of_two() || size > 1 << 28 {
-        return false;
-    }
-    // Decoding off, as firmware leaves a GPU it does not drive.
-    match function.config().read16(COMMAND) {
-        Ok(command) if command != u16::MAX && command & COMMAND_MEMORY == 0 => {}
-        _ => return false,
-    }
-    let Some(start) = firmware_map()
-        .and_then(|map| rom_room(&map.functions, address.segment, address.bus, size))
-        .filter(|&start| start != 0 && start + size <= 1 << 32)
-    else {
-        output::arguments(format_args!(
-            "GPU {address}: its register BAR of {size:#x} bytes has no place in the window above it\n"
-        ));
-        describe_bridges_above(address);
-        return false;
-    };
-    // The host must hold the place, as it does for every BAR a claim takes;
-    // the resource is given back for the claim to take again.
-    match services.bar_resource(
-        address,
-        Bar::Memory {
-            address: start,
-            size,
-            prefetchable: false,
-            wide,
-        },
-    ) {
-        Ok(resource) => drop(resource),
-        Err(error) => {
-            output::arguments(format_args!(
-                "GPU {address}: the host does not hold {start:#x} for its register BAR: {error:?}\n"
-            ));
-            return false;
-        }
-    }
-    let config = function.config();
-    let written = config.write32(offset, start as u32).and_then(|()| {
-        if wide {
-            config.write32(offset + 4, 0)
-        } else {
-            Ok(())
-        }
-    });
-    // The type bits of the register are read-only; the address bits are not.
-    let kept = matches!(config.read32(offset), Ok(word) if word & !0xf == start as u32);
-    if written.is_err() || !kept {
-        let _ = config.write32(offset, 0);
-        if wide {
-            let _ = config.write32(offset + 4, 0);
-        }
-        return false;
-    }
-    output::arguments(format_args!(
-        "GPU {address}: its register BAR of {size:#x} bytes, unassigned by firmware, placed at \
-         {start:#x} in the window above it, decoding off, as Linux assigns it\n"
     ));
     true
 }
@@ -2157,24 +2062,23 @@ fn claim(
     let (mut bars, mut resources) = (Vec::new(), ManuallyDrop::new(Vec::new()));
     let mut function_bars = function.bars().map_err(ServiceError::Config)?;
     let register_bar = (stack.kernel.registers)(adapter);
-    // A hybrid laptop's discrete GPU may come out of the firmware with no
-    // address in its register BAR. That claim is refused just below, so
-    // placing the BAR where Linux's PCI core would is a change only for a
-    // GPU that otherwise does not start.
+    // A hybrid laptop's discrete GPU powered on through ACPI from D3cold has
+    // every BAR at 0: its power was removed after firmware assigned them.
+    // That claim is refused just below, so writing them back is a change only
+    // for a GPU that otherwise does not start.
     if let Some(Bar::Memory {
         address: 0,
-        size,
         prefetchable: false,
-        wide,
+        ..
     }) = function_bars[register_bar]
     {
         output::arguments(format_args!(
             "GPU {address}: BARs as the firmware left them: {function_bars:?}\n"
         ));
-        if restore_bars_from_firmware(services, function)
-            || assign_register_bar(services, function, register_bar, size, wide)
-        {
+        if restore_bars_from_firmware(function) {
             function_bars = function.bars().map_err(ServiceError::Config)?;
+        } else {
+            describe_bridges_above(address);
         }
     }
     if let Err(why) =
