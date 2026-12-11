@@ -540,6 +540,7 @@ fn assign_register_bar(
         output::arguments(format_args!(
             "GPU {address}: its register BAR of {size:#x} bytes has no place in the window above it\n"
         ));
+        describe_bridges_above(address);
         return false;
     };
     // The host must hold the place, as it does for every BAR a claim takes;
@@ -554,7 +555,12 @@ fn assign_register_bar(
         },
     ) {
         Ok(resource) => drop(resource),
-        Err(_) => return false,
+        Err(error) => {
+            output::arguments(format_args!(
+                "GPU {address}: the host does not hold {start:#x} for its register BAR: {error:?}\n"
+            ));
+            return false;
+        }
     }
     let config = function.config();
     let written = config.write32(offset, start as u32).and_then(|()| {
@@ -578,6 +584,53 @@ fn assign_register_bar(
          {start:#x} in the window above it, decoding off, as Linux assigns it\n"
     ));
     true
+}
+
+/// What the firmware left of each bridge above `address` and of the functions
+/// on its bus, from the map taken before boot services ended: a bridge's buses
+/// and register 0x20, the memory window of a Type 1 header (base in bits 15:4
+/// and limit in bits 31:20, in steps of 1 MiB, the limit's low 20 bits all
+/// ones; a base above the limit forwards no memory), and the memory each BAR
+/// decodes. Read only; it writes nothing.
+fn describe_bridges_above(address: stela_drivers::bus::pci::Address) {
+    let Some(map) = firmware_map() else {
+        output::arguments(format_args!(
+            "GPU {address}: the firmware's PCI map is not kept\n"
+        ));
+        return;
+    };
+    for bridge in &map.functions {
+        let Some((secondary, subordinate, window)) = bridge.bridge else {
+            continue;
+        };
+        if bridge.segment != address.segment || address.bus < secondary || address.bus > subordinate
+        {
+            continue;
+        }
+        let base = u64::from(window & 0xfff0) << 16;
+        let limit = (u64::from((window >> 16) & 0xfff0) << 16) | 0xf_ffff;
+        if base > limit {
+            output::arguments(format_args!(
+                "GPU {address}: bridge {:02x}:{:02x}.{} forwards buses {secondary:#x}-{subordinate:#x}, register 0x20 = {window:#010x}: no memory window (base above limit)\n",
+                bridge.bus, bridge.device, bridge.function
+            ));
+        } else {
+            output::arguments(format_args!(
+                "GPU {address}: bridge {:02x}:{:02x}.{} forwards buses {secondary:#x}-{subordinate:#x}, register 0x20 = {window:#010x}: memory window {base:#x}-{limit:#x}\n",
+                bridge.bus, bridge.device, bridge.function
+            ));
+        }
+    }
+    for below in map
+        .functions
+        .iter()
+        .filter(|function| function.segment == address.segment && function.bus == address.bus)
+    {
+        output::arguments(format_args!(
+            "GPU {address}: firmware map {:02x}:{:02x}.{}: BAR spans {:x?}\n",
+            below.bus, below.device, below.function, below.spans
+        ));
+    }
 }
 
 /// Who runs PE work on the boot CPU, once the PEs run.
@@ -1964,9 +2017,13 @@ fn claim(
         prefetchable: false,
         wide,
     }) = function_bars[register_bar]
-        && assign_register_bar(services, function, register_bar, size, wide)
     {
-        function_bars = function.bars().map_err(ServiceError::Config)?;
+        output::arguments(format_args!(
+            "GPU {address}: BARs as the firmware left them: {function_bars:?}\n"
+        ));
+        if assign_register_bar(services, function, register_bar, size, wide) {
+            function_bars = function.bars().map_err(ServiceError::Config)?;
+        }
     }
     if let Err(why) =
         gpu::cold::register_bar(function_bars[register_bar], PAGE, stack.vendor.pci_id())
