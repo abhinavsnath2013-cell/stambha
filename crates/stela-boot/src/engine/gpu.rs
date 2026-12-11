@@ -504,6 +504,156 @@ fn expansion_rom(
     found
 }
 
+/// Where each memory BAR of a function that every BAR reads 0 on was before
+/// its power went: the firmware map keeps one span per memory BAR that
+/// firmware assigned, in register order, so each BAR takes the next span of
+/// its own size, aligned to that size, below 4 GiB unless the BAR is 64-bit.
+/// `None` where any BAR is already assigned, any span does not fit its BAR
+/// or spans are left over: such a function was not reset, or the map is not
+/// its own.
+fn restore_plan(
+    bars: &[Option<Bar>; 6],
+    spans: &[core::ops::Range<u64>],
+) -> Option<[Option<Bar>; 6]> {
+    let mut plan = [None; 6];
+    let mut spans = spans.iter();
+    for (index, bar) in bars.iter().enumerate() {
+        let Some(Bar::Memory {
+            address: 0,
+            size,
+            prefetchable,
+            wide,
+        }) = *bar
+        else {
+            if matches!(bar, Some(Bar::Memory { .. })) {
+                return None;
+            }
+            continue;
+        };
+        let span = spans.next()?;
+        if size == 0
+            || !size.is_power_of_two()
+            || span.end.checked_sub(span.start) != Some(size)
+            || span.start % size != 0
+            || (!wide && span.end > 1 << 32)
+        {
+            return None;
+        }
+        plan[index] = Some(Bar::Memory {
+            address: span.start,
+            size,
+            prefetchable,
+            wide,
+        });
+    }
+    if spans.next().is_some() || plan.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(plan)
+}
+
+/// A GPU that firmware powered off (D3cold) and that was powered on through
+/// ACPI comes up with every BAR at 0: removing its power reset its
+/// configuration, and no saved state is written back as Linux's
+/// `pci_restore_state` does. The firmware map taken while it was on holds
+/// where firmware had put each BAR ([`restore_plan`]), and the bridges above
+/// it kept their windows, since only the slot's power was cycled. With
+/// decoding off, each BAR is written back where it was, the host is asked
+/// to hold every span first, and the BARs are read back; a BAR that does not
+/// read back puts them all to 0 again and `false` is returned, so the claim
+/// is refused as it was.
+fn restore_bars_from_firmware(
+    services: &dyn NativeServices,
+    function: &mut Function<OwnedConfig>,
+) -> bool {
+    use stela_drivers::bus::pci::regs::{BASE_ADDRESS_0, COMMAND, COMMAND_MEMORY};
+    let address = function.address;
+    match function.config().read16(COMMAND) {
+        Ok(command) if command != u16::MAX && command & COMMAND_MEMORY == 0 => {}
+        _ => return false,
+    }
+    let Ok(bars) = function.bars() else {
+        return false;
+    };
+    let Some(map) = firmware_map() else {
+        return false;
+    };
+    let Some(before) = map.functions.iter().find(|before| {
+        before.segment == address.segment
+            && before.bus == address.bus
+            && before.device == address.device
+            && before.function == address.function
+    }) else {
+        return false;
+    };
+    let Some(plan) = restore_plan(&bars, &before.spans) else {
+        output::arguments(format_args!(
+            "GPU {address}: the firmware map does not match its BARs, not restored\n"
+        ));
+        return false;
+    };
+    for bar in plan.iter().flatten() {
+        match services.bar_resource(address, *bar) {
+            Ok(resource) => drop(resource),
+            Err(error) => {
+                output::arguments(format_args!(
+                    "GPU {address}: the host does not hold {bar:?}, not restored: {error:?}\n"
+                ));
+                return false;
+            }
+        }
+    }
+    let config = function.config();
+    let mut written = true;
+    for (index, planned) in plan.iter().enumerate() {
+        let Some(Bar::Memory {
+            address: start,
+            wide,
+            ..
+        }) = *planned
+        else {
+            continue;
+        };
+        let offset = BASE_ADDRESS_0 + 4 * index as u16;
+        written = config.write32(offset, start as u32).is_ok()
+            && (!wide || config.write32(offset + 4, (start >> 32) as u32).is_ok());
+        if !written {
+            break;
+        }
+    }
+    let kept = written
+        && matches!(function.bars(), Ok(now) if plan.iter().zip(now.iter()).all(
+            |(want, have)| match (want, have) {
+                (
+                    Some(Bar::Memory { address: want, .. }),
+                    Some(Bar::Memory { address: have, .. }),
+                ) => want == have,
+                (Some(_), _) => false,
+                _ => true,
+            }
+        ));
+    if !kept {
+        let config = function.config();
+        for (index, planned) in plan.iter().enumerate() {
+            if let Some(Bar::Memory { wide, .. }) = *planned {
+                let offset = BASE_ADDRESS_0 + 4 * index as u16;
+                let _ = config.write32(offset, 0);
+                if wide {
+                    let _ = config.write32(offset + 4, 0);
+                }
+            }
+        }
+        output::arguments(format_args!(
+            "GPU {address}: its BARs did not read back where the firmware had them, put to 0 again\n"
+        ));
+        return false;
+    }
+    output::arguments(format_args!(
+        "GPU {address}: its BARs written back where the firmware had them, decoding off: {plan:?}\n"
+    ));
+    true
+}
+
 /// Gives a register BAR that firmware left without an address one, as
 /// Linux's PCI core assigns an unassigned resource (`pci=realloc`): the
 /// lowest place aligned to its size in the non-prefetchable window of the
@@ -2021,7 +2171,9 @@ fn claim(
         output::arguments(format_args!(
             "GPU {address}: BARs as the firmware left them: {function_bars:?}\n"
         ));
-        if assign_register_bar(services, function, register_bar, size, wide) {
+        if restore_bars_from_firmware(services, function)
+            || assign_register_bar(services, function, register_bar, size, wide)
+        {
             function_bars = function.bars().map_err(ServiceError::Config)?;
         }
     }
