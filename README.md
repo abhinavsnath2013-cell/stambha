@@ -85,6 +85,9 @@ report helps just as much. Questions: the **#faq** channel on [Discord](https://
 
 <a href="https://github.com/garvitsurana271/stambha/graphs/contributors"><img src="https://contrib.rocks/image?repo=garvitsurana271/stambha" alt="Contributors"></a>
 
+**Support Stambha:** Stambha is free for everyone. If it made your PC more fun, you can
+[support it here](https://garvitsurana271.github.io/stambha/support/).
+
 ## Credits
 
 - Stambha is created and maintained by **Garvit Surana** ([@garvitsurana271](https://github.com/garvitsurana271)).
