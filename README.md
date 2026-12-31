@@ -2,6 +2,8 @@
 <p align="center"><a href="https://github.com/garvitsurana271/stambha/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-download-night.svg"><img src="assets/readme/btn-download-dawn.svg" width="32%" alt="Download Stambha"></picture></a>&nbsp;<a href="https://discord.gg/M66z9fPJy5"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-discord-night.svg"><img src="assets/readme/btn-discord-dawn.svg" width="32%" alt="Join the Discord"></picture></a>&nbsp;<a href="https://garvitsurana271.github.io/stambha/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/btn-website-night.svg"><img src="assets/readme/btn-website-dawn.svg" width="32%" alt="Website"></picture></a></p>
 <p align="center"><sub>Stambha runs the real, unmodified Apple-silicon macOS on ordinary Intel and AMD PCs, desktops and laptops, from a USB stick. Free and open source.</sub></p>
 
+> **Unofficial fork with an Optimus laptop fix.** If your NVIDIA GPU is refused with `register BAR refused: Unassigned` on a hybrid-graphics laptop, see [OPTIMUS-FIX.md](OPTIMUS-FIX.md). Tested on one laptop only; not reviewed by the Stambha author.
+
 <!-- SCREENSHOTS: add community showcase shots here once their owners say yes, each with "by @name" under it -->
 
 ## The details
